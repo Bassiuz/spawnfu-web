@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<!-- Without viewport-fit=cover the phone keeps the page out of its notch by itself. -->
+		<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+		<meta name="theme-color" content="#0e1f1a">
+		<meta name="robots" content="noindex, nofollow">
+		<title>Amfibido</title>
+		<style>
+html, body {
+	margin: 0;
+	height: 100%;
+	overflow: hidden;
+	overscroll-behavior: none;
+	background: #0e1f1a;
+	touch-action: none;
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+	-webkit-tap-highlight-color: transparent;
+}
+
+#canvas {
+	display: block;
+	outline: none;
+}
+
+#status {
+	position: fixed;
+	inset: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 18px;
+	background: #0e1f1a;
+	color: #fff4d6;
+	font: 17px/1.4 Georgia, 'Times New Roman', serif;
+	text-align: center;
+	transition: opacity 0.4s;
+}
+
+#status h1 {
+	margin: 0;
+	font-size: 40px;
+	font-weight: bold;
+	letter-spacing: 2px;
+}
+
+#bar {
+	width: min(60vw, 320px);
+	height: 8px;
+	border-radius: 4px;
+	background: rgba(255, 244, 214, 0.15);
+	overflow: hidden;
+}
+
+#done {
+	width: 0;
+	height: 100%;
+	border-radius: 4px;
+	background: #ffd98a;
+	transition: width 0.2s;
+}
+
+#words {
+	max-width: 80vw;
+	min-height: 48px;
+	white-space: pre-line;
+}
+
+#key {
+	display: none;
+	gap: 10px;
+}
+
+#key input {
+	width: 180px;
+	padding: 13px 14px;
+	border: 2px solid rgba(230, 191, 120, 0.6);
+	border-radius: 9px;
+	background: rgba(0, 0, 0, 0.3);
+	color: inherit;
+	font: inherit;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+#key button, #again {
+	padding: 14px 28px;
+	border: 2px solid #e6bf78;
+	border-radius: 9px;
+	background: #29331a;
+	color: inherit;
+	font: inherit;
+}
+
+#again {
+	display: none;
+}
+		</style>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+	</head>
+	<body>
+		<canvas id="canvas"></canvas>
+		<div id="status">
+			<h1>Amfibido</h1>
+			<div id="bar"><div id="done"></div></div>
+			<div id="words">Fetching the cards</div>
+			<form id="key">
+				<input id="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Password">
+				<button>Open</button>
+			</form>
+			<button id="again" onclick="location.reload()">Try again</button>
+		</div>
+		<script src="index.js"></script>
+		<script>
+const CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":35262764,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+// For a page that everybody can reach: how the game is locked, filled in by tools/pages/lock.mjs. The password is nowhere in it.
+const LOCK = {"salt":"08p/dDSiGGuwZSCLYdlV6w==","rounds":1000000,"proof":"ra2wINmXU6l2c/RcmtTqbK4KMJrDL8Wf4yf6nzpbwQo=","pieces":[{"file":"game0.bin?acae7181dd1e","size":35262792}],"size":35262764};
+const status = document.getElementById('status');
+const words = document.getElementById('words');
+
+function fail(what) {
+	console.error(what);
+	document.getElementById('bar').style.display = 'none';
+	document.getElementById('again').style.display = 'block';
+	words.textContent = 'The game could not start.\n' + (what && what.message ? what.message : what);
+}
+
+// The engine takes a touch that the phone took away (a call, the bar at the bottom) for a finger that was lifted, and would play the card
+// that hangs on it. So the finger goes under the table first, where letting go means nothing.
+window.addEventListener('touchcancel', (event) => {
+	if (!event.isTrusted) return;
+	const away = Array.from(event.changedTouches, (touch) => new Touch({ identifier: touch.identifier, target: touch.target, clientX: touch.clientX, clientY: 100000, pageX: touch.pageX, pageY: 100000 }));
+	event.stopImmediatePropagation();
+	for (const [what, still] of [['touchmove', away], ['touchcancel', []]]) {
+		event.target.dispatchEvent(new TouchEvent(what, { bubbles: true, cancelable: true, touches: still, targetTouches: still, changedTouches: away }));
+	}
+}, true);
+
+function progress(now, all) {
+	if (now > 0 && all > 0) {
+		document.getElementById('done').style.width = (100 * now / all) + '%';
+		words.textContent = now < all ? 'Fetching the cards, ' + Math.round(100 * now / all) + '%' : 'Shuffling';
+	}
+}
+
+function begin(starting) {
+	starting.then(() => {
+		status.style.opacity = 0;
+		setTimeout(() => status.remove(), 400);
+	}, fail);
+}
+
+const bytes = (text) => Uint8Array.from(atob(text), (letter) => letter.charCodeAt(0));
+
+// The first twelve bytes are different every time, and belong to the rest.
+const unlock = (key, locked) => crypto.subtle.decrypt({ name: 'AES-GCM', iv: locked.subarray(0, 12) }, key, locked.subarray(12));
+
+async function keyOf(password) {
+	const secret = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+	const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: bytes(LOCK.salt), iterations: LOCK.rounds }, secret, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+	await unlock(key, bytes(LOCK.proof));
+	return key;
+}
+
+// One piece after the other, so there is never more of it twice in the memory than one piece.
+async function fetchLocked(key) {
+	const all = LOCK.pieces.reduce((sum, piece) => sum + piece.size, 0);
+	const pack = new Uint8Array(LOCK.size);
+	let arrived = 0;
+	let open = 0;
+	for (const piece of LOCK.pieces) {
+		const answer = await fetch(piece.file);
+		if (!answer.ok) throw new Error('The game did not arrive (' + answer.status + ')');
+		const locked = new Uint8Array(piece.size);
+		const reader = answer.body.getReader();
+		let at = 0;
+		for (let part = await reader.read(); !part.done; part = await reader.read()) {
+			locked.set(part.value, at);
+			at += part.value.length;
+			arrived += part.value.length;
+			progress(arrived, all);
+		}
+		const plain = new Uint8Array(await unlock(key, locked));
+		pack.set(plain, open);
+		open += plain.length;
+	}
+	if (open !== LOCK.size) throw new Error('A part of the game is missing');
+	return pack.buffer;
+}
+
+async function startLocked(key) {
+	document.getElementById('key').style.display = 'none';
+	document.getElementById('bar').style.display = 'block';
+	const engine = new Engine(Object.assign({}, CONFIG, { args: ['--main-pack', 'index.pck'].concat(CONFIG.args) }));
+	const [pack] = await Promise.all([fetchLocked(key), engine.init(CONFIG.executable)]);
+	await engine.preloadFile(pack, 'index.pck');
+	await engine.start({});
+}
+
+const REMEMBERED = 'amfibido password';
+
+async function ask() {
+	const form = document.getElementById('key');
+	const field = document.getElementById('password');
+	document.getElementById('bar').style.display = 'none';
+	const before = localStorage.getItem(REMEMBERED);
+	if (before) {
+		words.textContent = '';
+		const key = await keyOf(before).catch(() => null);
+		if (key) return begin(startLocked(key));
+		localStorage.removeItem(REMEMBERED);
+	}
+	words.textContent = 'What is the password?';
+	form.style.display = 'flex';
+	form.onsubmit = async (event) => {
+		event.preventDefault();
+		const password = field.value.trim();
+		words.textContent = 'One moment';
+		const key = await keyOf(password).catch(() => null);
+		if (!key) {
+			words.textContent = 'That is not the password. Try again.';
+			field.select();
+			return;
+		}
+		localStorage.setItem(REMEMBERED, password);
+		field.blur();
+		begin(startLocked(key));
+	};
+}
+
+const missing = Engine.getMissingFeatures({ threads: false });
+if (missing.length > 0) {
+	fail('This browser misses something that it needs: ' + missing.join(', '));
+} else if (LOCK) {
+	ask().catch(fail);
+} else {
+	begin(new Engine(CONFIG).startGame({ onProgress: progress }));
+}
+		</script>
+	</body>
+</html>
+
